@@ -1,6 +1,6 @@
 # Sign-up forms
 
-Utskick takes sign-ups from your own websites in three ways. All of them end in the same function, `subscribe()` in `src/contacts.ts`, so the rules below hold whichever way a site connects.
+Utskick takes sign-ups from your own websites in three ways. The rules below hold whichever way a site connects.
 
 | Your site | How it connects | How Utskick knows it |
 |---|---|---|
@@ -13,10 +13,21 @@ Pick the first that fits. A browser form is the weakest: browsers send a true `O
 
 ## What a sign-up does
 
-- The address goes on the list with the consent id, the time and the form's name as its source (`subscriptions.source`).
-- A new sign-up for a list lifts a list-scoped `unsubscribe` for that list, from any form, and puts the address back. An address suppressed for every list (a hard bounce, a spam complaint, or cleaned in Mailchimp) stays out; that sign-up is dropped. Those suppressions, and any suppression on every list (`*`), are never lifted.
-- The answer is the same in every case, so a form cannot be used to find out who is on a list.
-- A known reader keeps their first name and country, and an existing subscription keeps its consent id, time and source. Without double opt-in, anyone can type someone else's address into a form, and must not be able to change what that person agreed to.
+Anyone can type someone else's address into a form. So a sign-up waits until the owner of the address confirms it (double opt-in, `src/confirm.ts`):
+
+1. The form's sign-up is stored in `signups`, on no list. Utskick mails the address a link, from the list's own sender. The mail holds nothing that was typed into the form.
+2. The link, `/confirm/<token>`, shows a button, because mail scanners open links. Pressing it puts the address on the list with the consent id and the form's name as its source (`subscriptions.source`), and the time it was pressed. The link works once, for two days.
+3. A sign-up nobody confirms is deleted after two days, address and all.
+
+An address gets at most one such mail a day per list, however often a form is sent. It gets none if it is on the list already, or bounced, complained, was cleaned in Mailchimp or was taken off by hand.
+
+- Confirming lifts the reader's own earlier unsubscribe from that list, in Mailchimp too, so someone who left can join again. The form alone never does. Nothing here lifts a bounce, a complaint or any other suppression on every list (`*`).
+- The answer is the same in every case, and goes out before the mail does, so a form cannot be used to find out who is on a list. Let the page say something true for all of them, such as "Check your inbox to confirm".
+- A known reader keeps their first name and country, and an existing subscription keeps its consent id, time and source.
+
+### Forms that have checked the address already
+
+A form with `"key": true, "verified": true` signs people up at once, without the mail. Use it only where the server knows that the person owns the address, as when it takes the address from their signed-in account, never from what they typed. Without a key, `verified` does nothing. Sign-ups over a service binding are always confirmed.
 
 ## `POST /subscribe`
 
@@ -34,7 +45,7 @@ The body is `application/json` or `application/x-www-form-urlencoded`, at most 2
 
 Answers:
 
-- `200 {"ok": true}`: signed up, already on the list, kept out after a bounce or complaint, or caught by the bot field. Utskick does not say which.
+- `200 {"ok": true}`: to be confirmed by mail, signed up (a `verified` form), already on the list, kept out after a bounce or complaint, or caught by the bot field. Utskick does not say which.
 - With `redirect`: `303` to that page. When the request is refused after the redirect has been checked, the browser goes to the same page with `?error=<code>` added.
 - Otherwise a small JSON error, `{"error": "<code>"}`, and nothing is stored:
 
@@ -63,7 +74,7 @@ Each list that takes form sign-ups names its current consent id. Each form names
   },
   "forms": {
     "example-web": { "lists": ["newsletter"], "origins": ["https://example.com", "https://www.example.com"] },
-    "example-app": { "lists": ["newsletter"], "key": true }
+    "example-app": { "lists": ["newsletter"], "key": true, "verified": true }
   }
 }
 ```
@@ -110,7 +121,7 @@ With `fetch` and JSON. The browser sends a preflight first, which Utskick answer
       body: JSON.stringify({ ...fields, list: 'newsletter' }),
     });
     const { error } = await res.json();
-    // show "Thanks" when !error, or a message per error code
+    // show "Check your inbox to confirm" when !error, or a message per error code
   });
 </script>
 ```
@@ -150,7 +161,7 @@ curl https://news.example.com/unsubscribe \
   -d '{"email": "reader@example.com", "list": "newsletter"}'
 ```
 
-It answers `200 {"ok": true}` whether or not the address was on the list, and the same errors as `/subscribe`. The address is suppressed for that list, so the form cannot sign it up again; the reader joins again by writing to you. Only a form with a key can do this, never a browser form. Whether someone is on a list is a separate call, `POST /subscribe/status`, with its own secret.
+It answers `200 {"ok": true}` whether or not the address was on the list, and the same errors as `/subscribe`. The address is suppressed for that list until its owner signs up again: by confirming, or at once through a `verified` form. Only a form with a key can do this, never a browser form. Whether someone is on a list is a separate call, `POST /subscribe/status`, with its own secret.
 
 ## 3. A Cloudflare Worker or Pages project, over a service binding
 
@@ -188,7 +199,7 @@ The body is `application/json` only, at most 2 KB, one object:
 
 Answers:
 
-- `200 {"subscribed": true}` or `200 {"subscribed": false}`. Nothing else: no address, name, consent, source or suppression reason. `false` covers never signed up, left, and bounced. `Cache-Control: no-store`.
+- `200 {"subscribed": true}` or `200 {"subscribed": false}`. Nothing else: no address, name, consent, source or suppression reason. `false` covers never signed up, not confirmed yet, left, and bounced. `Cache-Control: no-store`.
 - No CORS. This is server-to-server; a browser must not call it.
 
 | Status | `error` | Why |
@@ -218,6 +229,7 @@ Logs: `{ event: "subscription_status", list, subscribed }` on a 200, and `{ even
 - **Size.** At most 2 KB; Utskick stops reading past that.
 - **Rate.** 10 sign-ups a minute per form and client address (`CF-Connecting-IP`, or `X-Client-IP` from a form with a key; `ip` over a service binding), with the Workers Rate Limiting binding `SIGNUP_LIMITER` in `cloudflare.config.ts`. That binding counts per Cloudflare location and is meant to be cheap rather than exact, so a few more can get through. Without the binding, as in the tests, a counter in memory takes its place. Requests refused for their origin, key, size, type, body or redirect do not count; everything after those checks does, valid or not. `POST /subscribe/status` has its own limiter, `STATUS_LIMITER`: 120 lookups a minute per calling server (`CF-Connecting-IP` only; `X-Client-IP` is ignored, so a stolen `STATUS_KEY` cannot mint a new budget per guessed address).
 - **Bots.** The hidden `website` field: a bot that fills it gets the usual answer and nothing is stored.
+- **Confirmation.** Only the owner of an address can put it on a list, and a form can cause one mail a day per address and list.
 - **Consent.** Only the list's current consent id is accepted.
 - **No redirect elsewhere.** `redirect` must be on the form's own origins, compared as parsed URLs, so `https://example.com.evil.example/` and `javascript:` are refused.
 - **Nothing to learn.** The same answer for a new, a known and a suppressed address.
@@ -226,17 +238,3 @@ Logs: `{ event: "subscription_status", list, subscribed }` on a 200, and `{ even
 ## Changing the consent text
 
 The consent id names the text a reader agreed to: the words by the form and the privacy notice they link to. When either changes, give the list a new id (for example `newsletter-2027-03`) and change the form to send it. Utskick accepts only one id per list, so deploy the two close together: a sign-up sent with the old id in between gets `invalid_consent`. Each sign-up keeps the id it was made with, so you can later show which text each reader saw.
-
-## Next: double opt-in
-
-Version 1 signs an address up at once. Anyone can type someone else's address into a form, and that person then gets mail they never asked for. Some will mark it as spam, which harms the sending domain's standing with Gmail and others, and a sign-up alone does not prove that the owner of the address agreed. A confirmation mail fixes both: only the owner can click the link in it.
-
-How it would fit:
-
-1. `/subscribe` keeps every check above, but instead of calling `subscribe()` it stores a pending sign-up: address, list, consent id, source, time, and the SHA-256 of a random 128-bit token that expires after about 48 hours. It sends one plain mail through SES, with no marketing in it, that links to `/confirm/<token>`. The answer stays the same as now.
-2. `GET /confirm/<token>` only shows a button, because mail scanners open links, as for unsubscribing. The `POST` signs the address up and deletes the pending row together, so the token works once.
-3. The cron that already runs every minute deletes expired pending rows. A pending row is on no list, is never counted, and gets no other mail.
-4. At most one confirmation mail per address a day, so the form cannot be used to flood someone's inbox.
-5. The consent time is when the reader clicked, and the source and consent id are the ones from the form.
-
-It needs one new table in a new migration, and a confirmation template in the config per list.

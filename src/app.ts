@@ -1,4 +1,4 @@
-// Every HTTP route. Public: unsubscribe, click, open, archive, images, the SES webhook, sign-up forms.
+// Every HTTP route. Public: confirm a sign-up, unsubscribe, click, open, archive, images, the SES webhook, sign-up forms.
 // POST /subscribe/status is the web-app's server-to-server lookup (STATUS_KEY, never a form key). /admin is for the CLI.
 // Assistants: /mcp with a bearer token, OAuth under /oauth and /.well-known, and /approve/ for an admin (docs/mcp.md).
 // /dashboard: read-only numbers for a signed-in admin (docs/dashboard.md).
@@ -9,11 +9,12 @@ import type { Env } from './env.ts';
 import { forgetStatements, importContacts } from './contacts.ts';
 import { mcpRoute } from './mcp.ts';
 import { adminOAuth, oauthRoute } from './oauth.ts';
+import { confirmRoute } from './confirm.ts';
 import { archiveUnsubscribePage, confirmPage, donePage, notFound, testDonePage } from './pages.ts';
 import { render } from './render.ts';
 import { createSend, retryFailed, retryUnknown, runBatch, stats } from './send.ts';
 import { isSnsUrl, regionOf, verifySns, type SnsMessage } from './sns.ts';
-import { boundedText, signupRoute, unsubscribeRoute } from './signup.ts';
+import { boundedText, signupRoute, unsubscribeRoute, type Later } from './signup.ts';
 import { statusRoute } from './status.ts';
 import { burstLinks, burstMs, machineClick, machineOpen } from './tracking.ts';
 import { withLists } from './lists.ts';
@@ -23,6 +24,8 @@ const token = '([0-9a-f]{32})';
 const routes: [string, RegExp, (env: Env, request: Request, m: string[]) => Promise<Response>][] = [
   ['GET', new RegExp(`^/u/${token}$`), unsubscribePage],
   ['POST', new RegExp(`^/u/${token}$`), unsubscribe],
+  ['GET', new RegExp(`^/confirm/${token}$`), confirmRoute],
+  ['POST', new RegExp(`^/confirm/${token}$`), confirmRoute],
   ['GET', new RegExp(`^/c/${token}/(\\d{1,4})$`), click],
   ['HEAD', new RegExp(`^/c/${token}/(\\d{1,4})$`), click],
   ['GET', new RegExp(`^/o/${token}\\.gif$`), open],
@@ -32,7 +35,7 @@ const routes: [string, RegExp, (env: Env, request: Request, m: string[]) => Prom
   ['POST', /^\/hooks\/ses$/, sesWebhook],
 ];
 
-export async function handle(request: Request, env: Env): Promise<Response> {
+export async function handle(request: Request, env: Env, later?: Later): Promise<Response> {
   const url = new URL(request.url);
   try {
     // Lists colleagues made through an assistant join the config's for this request. Clicks, opens,
@@ -44,7 +47,7 @@ export async function handle(request: Request, env: Env): Promise<Response> {
       const res = await oauthRoute(request, env, url.pathname);
       if (res) return res;
     }
-    if (url.pathname === '/subscribe') return await signupRoute(request, env);
+    if (url.pathname === '/subscribe') return await signupRoute(request, env, later);
     // A server with STATUS_KEY, never a form key: is this one address on this list?
     if (url.pathname === '/subscribe/status') return await statusRoute(request, env);
     // GET /unsubscribe is the archive's page for readers; a POST is a server form taking someone off.

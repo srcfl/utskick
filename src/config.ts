@@ -19,6 +19,9 @@ export interface FormConfig {
   lists: string[];       // the lists it may sign people up for
   origins?: string[];    // where the page is served from, e.g. https://example.com: exact match, no path
   key?: boolean;         // posted by a server with the form's key from FORM_KEYS, never from a browser
+  // The form's server has checked that the person owns the address, as when they are signed in with
+  // it. They go on the list at once, without a confirmation mail. Only counts together with `key`.
+  verified?: boolean;
 }
 
 export interface Config {

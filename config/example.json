@@ -69,7 +69,8 @@
         "newsletter",
         "product-news"
       ],
-      "key": true
+      "key": true,
+      "verified": true
     }
   },
   "status": {

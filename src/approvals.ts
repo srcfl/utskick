@@ -5,6 +5,7 @@
 // trigger sends it, 14 mails a second.
 // The CLI's own sends (cli/utskick.ts) do not pass through here and the cron never touches them.
 import { audit } from './audit.ts';
+import { mailConfirmations, sweepSignups } from './confirm.ts';
 import type { Env } from './env.ts';
 import { getDraft, hex, inspectMail } from './drafts.ts';
 import { signedInAdmin } from './identity.ts';
@@ -14,7 +15,7 @@ import { page } from './pages.ts';
 import { escapeHtml, hasUnsubscribeLink, mailWarnings, render, stripComments, toText, trackedLinks } from './render.ts';
 import { createSend, runBatch } from './send.ts';
 import { sendEmail } from './ses.ts';
-import { boundedText } from './signup.ts';
+import { boundedText, logFailure } from './signup.ts';
 import { HttpError, iso, normalizeEmail, sha256 } from './util.ts';
 import { randomToken } from './clients.ts';
 
@@ -346,7 +347,10 @@ export async function runApproved(env: Env, o: RunOptions = {}) {
 
 export async function cron(env: Env) {
   // A send to a list a colleague made needs that list's sender and name.
-  const result = await runApproved(await withLists(env));
+  const all = await withLists(env);
+  // Sign-ups must not hold up a send, nor a send that fails hold up the sign-ups.
+  await sweepSignups(env).then(() => mailConfirmations(all)).catch(logFailure);
+  const result = await runApproved(all);
   await sweepOAuth(env, new Date());
   if (result.sent) console.log(JSON.stringify({ event: 'cron', sent: result.sent }));
   return result;

@@ -85,7 +85,8 @@
       "lists": [
         "app-users"
       ],
-      "key": true
+      "key": true,
+      "verified": true
     }
   },
   "status": {
