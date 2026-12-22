@@ -289,7 +289,7 @@ async function clientNames(env: Env, ids: (string | null)[]): Promise<Map<string
 }
 
 // --------------------------------------------------------------------------
-// The cron trigger: every minute, send what admins approved
+// The cron trigger: every minute, send what admins approved and what is due
 // --------------------------------------------------------------------------
 
 interface RunOptions {
@@ -311,9 +311,11 @@ export async function runApproved(env: Env, o: RunOptions = {}) {
   for (let batches = 0; batches < (o.maxBatches ?? 30) && clock() - start + 1000 <= budget; batches++) {
     // The approval page marks a request approved and then creates its send. A request approved in
     // the last two minutes whose send is not there yet is left for the next run, not failed.
-    const next = await env.DB.prepare(`SELECT a.id, a.send_key FROM approvals a WHERE a.status = 'approved'
-        AND (EXISTS (SELECT 1 FROM sends s WHERE s.key = a.send_key) OR a.decided_at < ?)
-      ORDER BY a.decided_at, a.id LIMIT 1`).bind(iso(new Date(Date.now() - 2 * 60_000))).first<{ id: string; send_key: string }>();
+    // A scheduled send (`--at`) has no approval: whoever made it confirmed the count then.
+    const next = await env.DB.prepare(`SELECT a.id, a.send_key, a.decided_at AS since FROM approvals a WHERE a.status = 'approved'
+        AND (EXISTS (SELECT 1 FROM sends s WHERE s.key = a.send_key) OR a.decided_at < ?1)
+      UNION ALL SELECT NULL, key, send_at FROM sends WHERE send_at <= ?2
+      ORDER BY since, send_key LIMIT 1`).bind(iso(new Date(Date.now() - 2 * 60_000)), iso(new Date())).first<{ id: string | null; send_key: string }>();
     if (!next) break;
     const began = clock();
     try {
@@ -338,7 +340,10 @@ export async function runApproved(env: Env, o: RunOptions = {}) {
     const left = await env.DB.prepare(`SELECT COUNT(*) AS n FROM deliveries WHERE status IN ('pending', 'sending') AND send_id = (SELECT id FROM sends WHERE key = ?)`)
       .bind(next.send_key).first<number>('n');
     // Rows left in unknown wait for a person (utskick retry-unknown), as for any send.
-    if (!left) await env.DB.prepare(`UPDATE approvals SET status = 'sent' WHERE id = ? AND status = 'approved'`).bind(next.id).run();
+    if (!left) {
+      await (next.id ? env.DB.prepare(`UPDATE approvals SET status = 'sent' WHERE id = ? AND status = 'approved'`).bind(next.id)
+        : env.DB.prepare('UPDATE sends SET send_at = NULL WHERE key = ?').bind(next.send_key)).run();
+    }
     await sleep(Math.max(0, 1000 - (clock() - began)));
   }
   return { sent, stopped: null as string | null };

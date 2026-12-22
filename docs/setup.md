@@ -125,7 +125,7 @@ Secrets file (`.secrets.json`, git-ignored, deleted after use):
 UTSKICK_CONFIG=config/<you>.json cf deploy --secrets-file .secrets.json && rm .secrets.json
 ```
 
-The deploy also adds a cron trigger that runs every minute: it sends what a person approved through an assistant, and clears out expired sign-in state. It does nothing when nothing is approved.
+The deploy also adds a cron trigger that runs every minute: it sends what a person approved through an assistant and what the CLI scheduled with `--at`, and clears out expired sign-in state.
 
 Apply every migration in `migrations/` (`cf d1 migrations apply <d1-id>` applies the ones not yet applied), also after an update. Some migrations rebuild a table (0003 rebuilds `contacts` so that no id is ever reused); D1's Time Travel can restore the database to any minute of the last 30 days if one goes wrong, so note the time before you apply.
 

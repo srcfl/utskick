@@ -19,6 +19,7 @@ export interface SendRow {
   html: string;
   links: string;
   fname_fallback: string;
+  send_at: string | null;    // when the cron starts a scheduled send
   test_name: string | null;  // a test's first name (--fname); a test never changes a contact's own
 }
 
@@ -34,14 +35,17 @@ interface CreateBody {
   testTo?: { email: string; firstName?: string }[];  // kind test
   parent?: string;                                    // kind resend: the key of the live send
   afterDays?: number;                                 // kind resend: wait this long after the parent went out
+  sendAt?: string;                                    // UTC, ISO 8601: the cron sends it from then on
   dryRun?: boolean;
 }
 
 const stuckAfterMs = 10 * 60 * 1000;
+const scheduleDays = 60;  // further ahead is a mistyped date
 
 // Contact ids a send goes to. ?2 is the list, ?3 the parent send (resend only).
 // The suppression check repeats at send time, so someone who leaves meanwhile is skipped.
 const notSuppressed = `NOT EXISTS (SELECT 1 FROM suppressions x WHERE x.email_hash = c.email_hash AND x.scope IN (?2, '*'))`;
+const reacted = `e.type IN ('open', 'click', 'bounce', 'soft-bounce', 'complaint', 'unsubscribe')`;
 const audiences: Record<Kind, string> = {
   live: `SELECT c.id FROM subscriptions s JOIN contacts c ON c.id = s.contact_id WHERE s.list = ?2 AND ${notSuppressed}`,
   // Those who got the parent and did nothing with it: no open, click, bounce, complaint or unsubscribe,
@@ -49,7 +53,7 @@ const audiences: Record<Kind, string> = {
   resend: `SELECT c.id FROM deliveries d JOIN contacts c ON c.id = d.contact_id
     JOIN subscriptions s ON s.contact_id = c.id AND s.list = ?2
     WHERE d.send_id = ?3 AND d.status = 'sent' AND ${notSuppressed}
-      AND NOT EXISTS (SELECT 1 FROM events e WHERE e.delivery_id = d.id AND e.type IN ('open', 'click', 'bounce', 'soft-bounce', 'complaint', 'unsubscribe'))
+      AND NOT EXISTS (SELECT 1 FROM events e WHERE e.delivery_id = d.id AND ${reacted})
       AND NOT EXISTS (SELECT 1 FROM deliveries r JOIN sends rs ON rs.id = r.send_id WHERE rs.parent_id = ?3 AND rs.kind = 'resend' AND r.contact_id = c.id)`,
   // A test goes out even if the address left the list, but never to a bounce or a complaint.
   test: `SELECT c.id FROM contacts c WHERE c.email IN (SELECT value FROM json_each(?3))
@@ -70,15 +74,23 @@ export async function createSend(env: Env, body: CreateBody, now = new Date()) {
   if (typeof subject !== 'string' || !subject.trim() || subject.length > 200 || /\p{Cc}/u.test(subject)) throw new HttpError(400, 'invalid_subject');
   // A resend goes to those who did not open. Without the pixel that is everyone, and they would get it twice.
   if (kind === 'resend' && !env.CONFIG.lists[list].opens) throw new HttpError(400, `resend_needs_opens: ${list} has no open pixel, so a resend would go to everyone again`);
+  let sendAt: string | null = null;
+  if (body.sendAt !== undefined) {
+    if (kind === 'test') throw new HttpError(400, 'invalid_send_at: a test goes out at once');
+    const at = typeof body.sendAt === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d+)?)?Z$/.test(body.sendAt) ? Date.parse(body.sendAt) : NaN;
+    if (!(at > now.getTime() && at <= now.getTime() + scheduleDays * 86_400_000)) throw new HttpError(400, `invalid_send_at: a UTC time ahead, at most ${scheduleDays} days`);
+    sendAt = iso(new Date(at));
+  }
   const html = stripComments(body.html);
   const links = trackedLinks(html);
   const contentHash = await sha256(JSON.stringify([list, kind, subject, html, body.parent ?? null]));
 
-  const existing = await env.DB.prepare('SELECT id, content_hash FROM sends WHERE key = ?').bind(key).first<{ id: number; content_hash: string }>();
+  const existing = await env.DB.prepare('SELECT id, content_hash, send_at FROM sends WHERE key = ?').bind(key).first<{ id: number; content_hash: string; send_at: string | null }>();
   if (existing) {
     if (existing.content_hash !== contentHash) throw new HttpError(409, 'send_exists_with_other_content');
+    if (sendAt && sendAt !== existing.send_at) throw new HttpError(409, `send_exists_with_other_time: ${existing.send_at ?? 'not scheduled'}`);
     const recipients = await env.DB.prepare('SELECT COUNT(*) AS n FROM deliveries WHERE send_id = ?').bind(existing.id).first<number>('n');
-    return { key, existing: true, recipients, links };
+    return { key, existing: true, recipients, links, sendAt: existing.send_at };
   }
 
   // The third parameter: the parent send's id for a resend, the test addresses for a test.
@@ -100,7 +112,7 @@ export async function createSend(env: Env, body: CreateBody, now = new Date()) {
     if (!parent?.id || parent.kind !== 'live' || parent.list !== list) throw new HttpError(400, 'invalid_parent');
     if (!parent.last_sent) throw new HttpError(409, 'parent_not_sent');
     const due = new Date(Date.parse(parent.last_sent) + (body.afterDays ?? 3) * 86_400_000);
-    if (now < due) throw new HttpError(409, `too_early: not before ${iso(due)}`);
+    if ((sendAt ? new Date(sendAt) : now) < due) throw new HttpError(409, `too_early: not before ${iso(due)}`);
     parentId = third = parent.id;
   }
 
@@ -119,10 +131,10 @@ export async function createSend(env: Env, body: CreateBody, now = new Date()) {
       : 0;
     const first = await env.DB.prepare(`SELECT c.email, c.first_name FROM contacts c WHERE c.id IN (${audience}) ORDER BY c.id LIMIT 1`).bind(...params).first<{ email: string; first_name: string | null }>();
     const sample = { email: first?.email ?? testTo[0]?.email ?? 'someone@example.com', first_name: first?.first_name ?? null };
-    const draft: SendRow = { id: 0, key, list, kind, subject, from_addr: body.from ?? meta.from, reply_to: body.replyTo ?? meta.replyTo ?? null, html, links: JSON.stringify(links), fname_fallback: fallback, test_name: testName };
+    const draft: SendRow = { id: 0, key, list, kind, subject, from_addr: body.from ?? meta.from, reply_to: body.replyTo ?? meta.replyTo ?? null, html, links: JSON.stringify(links), fname_fallback: fallback, send_at: sendAt, test_name: testName };
     const token = [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, '0')).join('');
     const mail = mailFor(env, draft, { ...sample, token });
-    return { key, dryRun: true, recipients, excluded, links, bytes: new TextEncoder().encode(mail.html).length, warnings: mailWarnings(html, mail.html), sample: mail };
+    return { key, dryRun: true, sendAt, recipients, excluded, links, bytes: new TextEncoder().encode(mail.html).length, warnings: mailWarnings(html, mail.html), sample: mail };
   }
 
   // A test address needs a contact row for its delivery. A known one stays as it is, and a bounced or
@@ -133,14 +145,26 @@ export async function createSend(env: Env, body: CreateBody, now = new Date()) {
       WHERE NOT EXISTS (SELECT 1 FROM suppressions WHERE email_hash = ?2 AND scope = '*')`).bind(t.email, await sha256(t.email!)));
   }
   statements.push(
-    env.DB.prepare(`INSERT INTO sends (key, list, kind, parent_id, subject, from_addr, reply_to, html, content_hash, links, fname_fallback, test_name)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .bind(key, list, kind, parentId, subject, body.from ?? meta.from, body.replyTo ?? meta.replyTo ?? null, html, contentHash, JSON.stringify(links), fallback, testName),
+    env.DB.prepare(`INSERT INTO sends (key, list, kind, parent_id, subject, from_addr, reply_to, html, content_hash, links, fname_fallback, test_name, send_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .bind(key, list, kind, parentId, subject, body.from ?? meta.from, body.replyTo ?? meta.replyTo ?? null, html, contentHash, JSON.stringify(links), fallback, testName, sendAt),
     env.DB.prepare(`INSERT INTO deliveries (send_id, contact_id, token)
       SELECT (SELECT id FROM sends WHERE key = ?1), a.id, lower(hex(randomblob(16))) FROM (${audience}) a`).bind(...params),
   );
   const results = await env.DB.batch(statements);
-  return { key, existing: false, recipients: results.at(-1)!.meta.changes, links };
+  return { key, existing: false, recipients: results.at(-1)!.meta.changes, links, sendAt };
+}
+
+// Takes back a scheduled send whose time has not come: nothing of it has gone out, so nothing is kept,
+// and its key is free again. One transaction, so it is whole or gone, never half.
+export async function cancelSend(env: Env, key: string, now = new Date()) {
+  const waiting = `key = ?1 AND send_at > ?2 AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.send_id = sends.id AND d.status != 'pending')`;
+  const [rows, send] = await env.DB.batch([
+    env.DB.prepare(`DELETE FROM deliveries WHERE send_id = (SELECT id FROM sends WHERE ${waiting})`).bind(key, iso(now)),
+    env.DB.prepare(`DELETE FROM sends WHERE ${waiting}`).bind(key, iso(now)),
+  ]);
+  if (!send.meta.changes) throw new HttpError(409, 'not_waiting: only a scheduled send whose time has not come can be cancelled');
+  return { key, cancelled: true, recipients: rows.meta.changes };
 }
 
 interface Recipient { email: string; first_name: string | null; token: string }
@@ -181,6 +205,7 @@ export function mailFor(env: Env, send: SendRow, r: Recipient): Mail & { to: str
 export async function runBatch(env: Env, key: string, max: number, now = new Date()) {
   const send = await env.DB.prepare('SELECT * FROM sends WHERE key = ?').bind(key).first<SendRow>();
   if (!send) throw new HttpError(404, 'no_such_send');
+  if (send.send_at && iso(now) < send.send_at) throw new HttpError(409, `scheduled: goes out at ${send.send_at}`);
   const limit = Math.max(1, Math.min(50, Math.floor(max) || 10));
 
   // A row stuck in sending means SES may or may not have the mail. Rather none than two.
@@ -197,6 +222,9 @@ export async function runBatch(env: Env, key: string, max: number, now = new Dat
         CASE WHEN c.id IS NULL THEN 0
           WHEN EXISTS (SELECT 1 FROM suppressions x WHERE x.email_hash = c.email_hash AND (x.scope = '*' OR (x.scope = ?1 AND ?2 != 'test'))) THEN 0
           WHEN ?2 = 'test' THEN 1
+          -- A resend may have waited since its audience was picked: leave out who has opened the parent since.
+          WHEN ?2 = 'resend' AND EXISTS (SELECT 1 FROM deliveries p JOIN events e ON e.delivery_id = p.id
+            WHERE p.contact_id = c.id AND p.send_id = (SELECT parent_id FROM sends WHERE id = d.send_id) AND ${reacted}) THEN 0
           WHEN EXISTS (SELECT 1 FROM subscriptions s WHERE s.contact_id = c.id AND s.list = ?1) THEN 1
           ELSE 0 END AS ok
       FROM deliveries d LEFT JOIN contacts c ON c.id = d.contact_id WHERE d.id IN (${claimed.map((_, i) => `?${i + 3}`).join(', ')})`)
@@ -286,8 +314,8 @@ export async function retryFailed(env: Env, key: string) {
 // mails only machines touched (a scanner, Apple's privacy proxy: src/tracking.ts), and for any.
 // Rates are of mails sent, as fractions; null when nothing was sent.
 export async function stats(env: Env, key: string) {
-  const send = await env.DB.prepare('SELECT id, key, list, kind, subject, links, created_at FROM sends WHERE key = ?').bind(key)
-    .first<{ id: number; key: string; list: string; kind: Kind; subject: string; links: string; created_at: string }>();
+  const send = await env.DB.prepare('SELECT id, key, list, kind, subject, links, created_at, send_at FROM sends WHERE key = ?').bind(key)
+    .first<{ id: number; key: string; list: string; kind: Kind; subject: string; links: string; created_at: string; send_at: string | null }>();
   if (!send) throw new HttpError(404, 'no_such_send');
   const status: Record<string, number> = {};
   let recipients = 0;
@@ -312,7 +340,7 @@ export async function stats(env: Env, key: string) {
   const opens = count(events.get('open')), clickCount = count(events.get('click'));
   const share = (part: number, whole: number) => whole ? Math.round(10_000 * part / whole) / 10_000 : null;
   return {
-    key: send.key, list: send.list, kind: send.kind, subject: send.subject, created_at: send.created_at,
+    key: send.key, list: send.list, kind: send.kind, subject: send.subject, created_at: send.created_at, sendAt: send.send_at,
     recipients, status,
     delivered: once('delivery'),
     bounced: once('bounce'),
