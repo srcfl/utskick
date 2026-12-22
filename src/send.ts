@@ -81,6 +81,14 @@ export async function createSend(env: Env, body: CreateBody, now = new Date()) {
     return { key, existing: true, recipients, links };
   }
 
+  // The same issue under a second key would reach every reader twice: a mistyped key, or two people
+  // sending at once. Whatever its subject says. A resend is how to reach those who did not open.
+  const refuseTwin = async () => {
+    const twin = await env.DB.prepare(`SELECT key FROM sends WHERE list = ? AND kind = 'live' AND html = ? ORDER BY id DESC LIMIT 1`).bind(list, html).first<string>('key');
+    if (twin) throw new HttpError(409, `already_sent_as: ${twin} is this same mail to the same list. Carry on with that key, or change the mail.`);
+  };
+  if (kind === 'live') await refuseTwin();
+
   // The third parameter: the parent send's id for a resend, the test addresses for a test.
   let third: number | string | null = null;
   const testTo = (body.testTo ?? []).map(t => ({ email: normalizeEmail(t.email), firstName: t.firstName?.trim() || null }));
@@ -134,12 +142,15 @@ export async function createSend(env: Env, body: CreateBody, now = new Date()) {
   }
   statements.push(
     env.DB.prepare(`INSERT INTO sends (key, list, kind, parent_id, subject, from_addr, reply_to, html, content_hash, links, fname_fallback, test_name)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12
+      WHERE ?3 != 'live' OR NOT EXISTS (SELECT 1 FROM sends WHERE list = ?2 AND kind = 'live' AND html = ?8)`)
       .bind(key, list, kind, parentId, subject, body.from ?? meta.from, body.replyTo ?? meta.replyTo ?? null, html, contentHash, JSON.stringify(links), fallback, testName),
     env.DB.prepare(`INSERT INTO deliveries (send_id, contact_id, token)
-      SELECT (SELECT id FROM sends WHERE key = ?1), a.id, lower(hex(randomblob(16))) FROM (${audience}) a`).bind(...params),
+      SELECT s.id, a.id, lower(hex(randomblob(16))) FROM (${audience}) a JOIN sends s ON s.key = ?1`).bind(...params),
   );
   const results = await env.DB.batch(statements);
+  // Someone created the twin after the check above, so the insert left this send out.
+  if (!results.at(-2)!.meta.changes) await refuseTwin();
   return { key, existing: false, recipients: results.at(-1)!.meta.changes, links };
 }
 

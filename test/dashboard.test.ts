@@ -66,7 +66,7 @@ async function seed(env: TestEnv) {
   await post(env, '/admin/sends/the-source-30-test-ab12/batch', { max: 5 });
 
   const c = await connect(env, { scope: 'drafts.write' });
-  const draft = (await callTool(env, c.access, 'draft_save', { list: 'the-source', subject: 'Issue 31', html: issueHtml })).data.id;
+  const draft = (await callTool(env, c.access, 'draft_save', { list: 'the-source', subject: 'Issue 31', html: issueHtml.replace('</body>', '<p>31</p></body>') })).data.id;
   const asked = await callTool(env, c.access, 'request_send', { draft, key: 'the-source-31' });
   assert.equal(asked.error, null, asked.error ?? '');
   env.DEV_IDENTITY = 'admin@example.com';

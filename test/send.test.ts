@@ -84,6 +84,46 @@ test('creating the same send again is a no-op, and other content under the same 
   assert.equal(ses.outbox.length, 3);
 });
 
+test('the same mail to the same list under another key is refused, already in the dry run', async () => {
+  ses = fakeSes();
+  const env = testEnv();
+  await seed(env, 2);
+  await create(env);
+  for (const extra of [{ dryRun: true }, {}, { subject: 'Another subject' }, { html: issue20.replace('</body>', '<!-- a note to ourselves --></body>') }]) {
+    const { status, body } = await create(env, { ...issue, key: 'the-source-21', ...extra });
+    assert.equal(status, 409);
+    assert.match(body.error, /^already_sent_as: the-source-20 /);
+  }
+  assert.deepEqual(await rows(env, 'SELECT key FROM sends'), [{ key: 'the-source-20' }]);
+  // A changed mail, another list, a test and a carry-on with the first key all go through.
+  assert.equal((await create(env, { ...issue, key: 'the-source-21', html: issue20.replace('</body>', '<p>New</p></body>') })).status, 200);
+  assert.equal((await create(env, { ...issue, key: 'ftw-1', list: 'ftw-news' })).status, 200);
+  assert.equal((await create(env, { ...issue, key: 'the-source-20-test-1', kind: 'test', testTo: [{ email: 'tester@example.com' }] })).status, 200);
+  assert.equal((await create(env)).body.existing, true);
+});
+
+test('two people creating the same mail at once under two keys: one send, one mail each', async () => {
+  ses = fakeSes();
+  const env = testEnv();
+  await seed(env, 3);
+  // Neither writes until both have looked for a twin and found none.
+  const batch = env.DB.batch.bind(env.DB);
+  let arrived = 0, release = () => {}, last: Promise<unknown> = Promise.resolve();
+  const bothIn = new Promise<void>(r => { release = r; });
+  env.DB.batch = (async (statements: Parameters<typeof batch>[0]) => {
+    if (++arrived === 2) release();
+    await bothIn;
+    // One transaction at a time, as D1 does.
+    const mine = last.then(() => batch(statements));
+    last = mine.catch(() => {});
+    return mine;
+  }) as typeof env.DB.batch;
+  const both = await Promise.all(['a-key', 'b-key'].map(key => create(env, { ...issue, key })));
+  assert.deepEqual(both.map(r => r.status).sort(), [200, 409]);
+  assert.equal((await rows(env, 'SELECT * FROM sends')).length, 1);
+  assert.equal((await rows(env, 'SELECT * FROM deliveries')).length, 3);
+});
+
 test('an interrupted send resumes without duplicates; a row stuck mid-send is left for a person to decide', async () => {
   ses = fakeSes();
   const env = testEnv();

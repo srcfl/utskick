@@ -181,6 +181,6 @@ Go through every line before the first `--confirm`.
 - **D1:** `cf d1 migrations list <d1-id>` lists no migration left to apply.
 - **Mailchimp:** stop every Mailchimp send to the audience (campaigns, automations, RSS), then take a fresh export right before the import, so nobody who left in Mailchimp gets the issue.
 - **Dry run:** the count matches Mailchimp's subscribed count, or you know why not (the import's "left out" count), and you have read every `warning:` line.
-- **If the send stops:** run `node cli/utskick.ts resume <key>` with the same key. Never start it again under a new key: a new key mails everyone again.
+- **If the send stops:** run `node cli/utskick.ts resume <key>` with the same key. Never start it again under a new key: the same mail is refused, but a changed one goes to everyone again.
 - **Resends:** at most one per issue.
 - **Gmail:** register `$DOMAIN` in Google Postmaster Tools and watch the spam rate. Keep it under 0.3%, Gmail's limit; under 0.1% is the aim.
