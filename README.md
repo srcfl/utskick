@@ -36,7 +36,7 @@ issue HTML ──► CLI ──/admin──► Worker ──SendEmail──► A
 
 1. `send … --dry-run` counts the audience (subscribers of the list, minus suppressed addresses), lists the links it will track, and writes a sample mail to `.dev/`.
 2. A live send needs `--confirm <count>`, the number the dry run printed. Without it nothing goes out.
-3. Creating a send writes one delivery row per recipient, each with a random token. Creating it again with the same content does nothing; other content under the same key is refused.
+3. Creating a send writes one delivery row per recipient, each with a random token. Creating it again with the same content does nothing; other content under the same key is refused, and so is the same mail to the same list under another key.
 4. The CLI asks the Worker for batches of up to 14 mails (SES's default rate), one batch a second. Each row is claimed before SES is called and settled as soon as SES answers, so a stopped send resumes where it stopped (`resume <key>`). When SES's answer is lost or SES answers with a server error, the row becomes `unknown` and is not retried on its own ("rather none than two"); `retry-unknown` sends those again. An address SES refuses is `failed` (`retry-failed` puts those back in line). An account or settings error (access denied, sending paused, an unverified domain or the SES sandbox, the day's quota spent, or SES refusing every mail of a batch the same way) stops the send with the rest pending: fix the cause, then `resume`. A row whose answer was lost turns `sent` by itself when SES's delivery event for it arrives. After the last batch the CLI says if any rows are still sending, unknown or failed, and what to run.
 5. Unsubscribes, bounces and complaints are checked again at send time.
 
