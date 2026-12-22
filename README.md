@@ -25,7 +25,7 @@ issue HTML ──► CLI ──/admin──► Worker ──SendEmail──► A
    readers: /u /c /o /a ─────────┤  ├── D1 (lists, sends, │
    sites:   /subscribe, /subscribe/status, RPC ─────┤  │   events, OAuth)    └─ SNS ──► /hooks/ses
    assistants: /mcp + OAuth ─────┤  └── R2 (images)
-   admins:  /dashboard, /approve ┘      cron: sends what a person approved
+   admins:  /dashboard, /approve ┘      cron: sends what is approved or due
 ```
 
 - **Worker** (`src/`): one Cloudflare Worker. It keeps contacts, lists, sends, deliveries, events and OAuth state in D1, sends through the SES v2 API, and serves everything readers, sites, assistants and admins reach.
@@ -39,6 +39,7 @@ issue HTML ──► CLI ──/admin──► Worker ──SendEmail──► A
 3. Creating a send writes one delivery row per recipient, each with a random token. Creating it again with the same content does nothing; other content under the same key is refused.
 4. The CLI asks the Worker for batches of up to 14 mails (SES's default rate), one batch a second. Each row is claimed before SES is called and settled as soon as SES answers, so a stopped send resumes where it stopped (`resume <key>`). When SES's answer is lost or SES answers with a server error, the row becomes `unknown` and is not retried on its own ("rather none than two"); `retry-unknown` sends those again. An address SES refuses is `failed` (`retry-failed` puts those back in line). An account or settings error (access denied, sending paused, an unverified domain or the SES sandbox, the day's quota spent, or SES refusing every mail of a batch the same way) stops the send with the rest pending: fix the cause, then `resume`. A row whose answer was lost turns `sent` by itself when SES's delivery event for it arrives. After the last batch the CLI says if any rows are still sending, unknown or failed, and what to run.
 5. Unsubscribes, bounces and complaints are checked again at send time.
+6. With `--at "2027-01-14 08:00"` (this computer's time zone) the send is created now, for the count you confirm, and the Worker's cron sends it from that time, within a minute; your computer may be off. Someone who joins the list in between does not get it, and someone who leaves does not either. A resend also leaves out those who have opened the issue since. `cancel <key>` takes it back until its time comes.
 
 ## Getting started
 
@@ -61,6 +62,8 @@ node cli/utskick.ts send issue.html --list newsletter --key newsletter-1 --subje
 node cli/utskick.ts send issue.html --list newsletter --key newsletter-1 --subject "…" --test you@example.com --fname You
 node cli/utskick.ts send issue.html --list newsletter --key newsletter-1 --subject "…" --confirm <count>
 node cli/utskick.ts resend issue.html --list newsletter --parent newsletter-1 --subject "…" --after-days 3 --confirm <count>
+node cli/utskick.ts send issue.html --list newsletter --key newsletter-1 --subject "…" --at "2027-01-14 08:00" --confirm <count>
+node cli/utskick.ts cancel newsletter-1          # take back a scheduled send
 node cli/utskick.ts stats newsletter-1
 node cli/utskick.ts resume newsletter-1          # carry on after a stop
 node cli/utskick.ts retry-unknown newsletter-1   # send again what SES may not have got

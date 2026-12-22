@@ -71,7 +71,7 @@ async function all<T>(env: Env, sql: string, ...params: unknown[]): Promise<T[]>
 // /dashboard
 // --------------------------------------------------------------------------
 
-interface SendRow { id: number; key: string; list: string; kind: string; created_at: string; recipients: number; sent: number }
+interface SendRow { id: number; key: string; list: string; kind: string; created_at: string; send_at: string | null; recipients: number; sent: number }
 interface PendingRow {
   id: string; send_key: string; list: string; subject: string; recipients: number; created_at: string; expires_at: string;
   client_id: string; client_name: string | null;
@@ -82,7 +82,7 @@ interface PendingRow {
 // The assistant's name as the admin saw it on the consent page, while its grant lasts.
 const clientName = (alias: string, column = 'client_id') => `(SELECT g.client_name FROM oauth_grants g WHERE g.client_id = ${alias}.${column} ORDER BY g.created_at DESC LIMIT 1)`;
 // ?1: show test sends; ?2: how many.
-const latestSends = `SELECT id, key, list, kind, created_at FROM sends WHERE ?1 OR kind != 'test' ORDER BY id DESC LIMIT ?2`;
+const latestSends = `SELECT id, key, list, kind, created_at, send_at FROM sends WHERE ?1 OR kind != 'test' ORDER BY id DESC LIMIT ?2`;
 
 async function overview(env: Env, tests: boolean): Promise<Response> {
   const now = new Date();
@@ -96,7 +96,7 @@ async function overview(env: Env, tests: boolean): Promise<Response> {
     all<{ list: string; source: string; total: number; recent: number }>(env,
       `SELECT list, source, COUNT(*) AS total, SUM(consented_at >= ?) AS recent FROM subscriptions GROUP BY list, source`, since),
     all<{ scope: string; n: number }>(env, `SELECT scope, COUNT(*) AS n FROM suppressions GROUP BY scope`),
-    all<SendRow>(env, `SELECT s.id, s.key, s.list, s.kind, s.created_at, COUNT(d.id) AS recipients, COALESCE(SUM(d.status = 'sent'), 0) AS sent
+    all<SendRow>(env, `SELECT s.id, s.key, s.list, s.kind, s.created_at, s.send_at, COUNT(d.id) AS recipients, COALESCE(SUM(d.status = 'sent'), 0) AS sent
       FROM (${latestSends}) s LEFT JOIN deliveries d ON d.send_id = s.id GROUP BY s.id ORDER BY s.id DESC`, tests ? 1 : 0, sendsShown),
     // Opens as most tools count them, any open; clicks by people only (src/tracking.ts).
     all<{ send_id: number; type: string; n: number }>(env, `SELECT d.send_id, e.type, COUNT(DISTINCT CASE WHEN e.type != 'click' OR e.machine = 0 THEN e.delivery_id END) AS n
@@ -125,7 +125,7 @@ async function overview(env: Env, tests: boolean): Promise<Response> {
     const pixel = !!env.CONFIG.lists[s.list]?.opens;
     const share = (n: number) => `${num(n)} <span class="pct">${rate(n, s.sent)}</span>`;
     return `<tr id="send-${escapeHtml(s.key)}"><th scope="row"><a href="/dashboard/sends/${escapeHtml(s.key)}">${escapeHtml(s.key)}</a><span class="sub">${escapeHtml(listName(env, s.list))}</span></th>`
-      + `<td>${kind(s.kind)}</td><td>${when(s.created_at)}</td>`
+      + `<td>${kind(s.kind)}</td><td>${when(s.created_at)}${s.send_at ? `<span class="sub">goes out ${when(s.send_at)}</span>` : ''}</td>`
       + [s.recipients, s.sent, e.delivery ?? 0].map(n => `<td class="num">${num(n)}</td>`).join('')
       + `<td class="num">${pixel ? share(e.open ?? 0) : '<span class="muted">no pixel</span>'}</td><td class="num">${share(e.click ?? 0)}</td>`
       + [e.bounce ?? 0, e.complaint ?? 0, e.unsubscribe ?? 0].map(n => `<td class="num">${num(n)}</td>`).join('')
@@ -256,7 +256,7 @@ async function sendPage(env: Env, key: string): Promise<Response> {
   }
 
   return shell(env, s.key, `<h1>${escapeHtml(s.key)}</h1>
-<p class="meta">${kind(s.kind)} ${escapeHtml(listName(env, s.list))} · created ${when(s.created_at)}${start ? ` · first mail ${when(start)}` : ''}</p>
+<p class="meta">${kind(s.kind)} ${escapeHtml(listName(env, s.list))} · created ${when(s.created_at)}${s.sendAt ? ` · goes out ${when(s.sendAt)}` : ''}${start ? ` · first mail ${when(start)}` : ''}</p>
 <p>Subject: ${text(s.subject)}</p>
 ${related.map(r => `<p>${r}</p>`).join('\n')}
 <div class="tiles">${tiles.join('')}</div>

@@ -2,6 +2,7 @@ import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { handle } from '../src/app.ts';
+import { runApproved } from '../src/approvals.ts';
 import { runBatch } from '../src/send.ts';
 import { admin, fakeSes, rows, testEnv } from './helpers.ts';
 
@@ -287,4 +288,88 @@ test('a resend is refused for a list without the open pixel', async () => {
     assert.equal(status, 400);
     assert.match(body.error, /^resend_needs_opens/);
   }
+});
+
+// --at
+const inAnHour = () => new Date(Date.now() + 3600_000).toISOString().replace(/\.\d+Z$/, 'Z');
+const noWait = { sleep: async () => {} };
+const due = (env: ReturnType<typeof testEnv>, key: string) => env.DB.prepare(`UPDATE sends SET send_at = '2026-01-01T00:00:00Z' WHERE key = ?`).bind(key).run();
+
+test('a scheduled send waits for its time, then the cron sends it once', async () => {
+  ses = fakeSes();
+  const env = testEnv();
+  await seed(env, 20);
+  const sendAt = inAnHour();
+  assert.equal((await create(env, { ...issue, sendAt, dryRun: true })).body.sendAt, sendAt);
+  assert.equal((await create(env, { ...issue, sendAt })).body.recipients, 20);
+
+  assert.equal((await runApproved(env, noWait)).sent, 0);
+  const early = await handle(admin('/admin/sends/the-source-20/batch', { max: 10 }), env);
+  assert.equal(early.status, 409, 'nor does the CLI\'s resume send it early');
+  assert.match((await early.json() as { error: string }).error, /^scheduled: /);
+  assert.equal((await handle(new Request('https://news.test/a/the-source-20'), env)).status, 404, 'its web version is not out either');
+  assert.equal(ses.outbox.length, 0);
+
+  // Someone leaves while it waits.
+  await env.DB.prepare(`INSERT INTO suppressions (email_hash, scope, reason) SELECT email_hash, 'the-source', 'unsubscribe' FROM contacts WHERE email = 'p3@example.com'`).run();
+  await due(env, 'the-source-20');
+  assert.equal((await runApproved(env, noWait)).sent, 19);
+  assert.equal((await runApproved(env, noWait)).sent, 0);
+  assert.equal(ses.outbox.length, 19);
+  assert.deepEqual(await rows(env, 'SELECT send_at FROM sends'), [{ send_at: null }], 'done, so the cron leaves it alone');
+});
+
+test('the cron leaves a send without a time to the CLI', async () => {
+  ses = fakeSes();
+  const env = testEnv();
+  await seed(env, 3);
+  await create(env);
+  assert.equal((await runApproved(env, noWait)).sent, 0);
+});
+
+test('a scheduled send can be taken back until its time comes, and its key used again', async () => {
+  ses = fakeSes();
+  const env = testEnv();
+  await seed(env, 3);
+  const cancel = async (key: string) => (await handle(admin(`/admin/sends/${key}/cancel`, {}), env)).status;
+  await create(env, { ...issue, sendAt: inAnHour() });
+  assert.equal(await cancel('the-source-20'), 200);
+  assert.deepEqual([await rows(env, 'SELECT * FROM sends'), await rows(env, 'SELECT * FROM deliveries')], [[], []]);
+  assert.equal(await cancel('the-source-20'), 409);
+
+  await create(env, { ...issue, sendAt: inAnHour() });
+  await due(env, 'the-source-20');
+  assert.equal(await cancel('the-source-20'), 409, 'its time has come');
+  await create(env, { ...issue, key: 'the-source-21', html: issue20.replace('</body>', '<p>21</p></body>') });
+  assert.equal(await cancel('the-source-21'), 409, 'never scheduled');
+  assert.equal((await rows(env, 'SELECT * FROM deliveries')).length, 6);
+});
+
+test('a scheduled resend leaves out those who opened the issue while it waited', async () => {
+  ses = fakeSes();
+  const env = testEnv();
+  await seed(env, 4);
+  await create(env);
+  await batch(env, 'the-source-20');
+  const resend = { key: 'the-source-20-resend', list: 'the-source', kind: 'resend', parent: 'the-source-20', subject: 'Again', html: issue20 };
+  const inDays = (d: number) => new Date(Date.now() + d * 86_400_000).toISOString();
+  assert.equal((await create(env, { ...resend, afterDays: 3, sendAt: inDays(2) })).status, 409, 'the wait counts to when it goes out');
+  assert.equal((await create(env, { ...resend, afterDays: 3, sendAt: inDays(4) })).body.recipients, 4);
+  await env.DB.prepare(`INSERT INTO events (delivery_id, type) SELECT MIN(id), 'open' FROM deliveries`).run();
+  await due(env, 'the-source-20-resend');
+  assert.equal((await runApproved(env, noWait)).sent, 3);
+  assert.deepEqual(await rows(env, `SELECT status, COUNT(*) AS n FROM deliveries WHERE send_id = 2 GROUP BY status ORDER BY status`), [{ status: 'sent', n: 3 }, { status: 'skipped', n: 1 }]);
+});
+
+test('a time that is past, far off, without a zone or for a test is refused', async () => {
+  ses = fakeSes();
+  const env = testEnv();
+  await seed(env, 1);
+  for (const sendAt of ['2020-01-01T08:00:00Z', '2099-01-01T08:00:00Z', '2027-01-14T08:00', '2027-01-14', 'tomorrow', 5, null, '']) {
+    assert.equal((await create(env, { ...issue, sendAt })).status, 400, String(sendAt));
+  }
+  assert.equal((await create(env, { ...issue, kind: 'test', testTo: [{ email: 'tester@example.com' }], sendAt: inAnHour() })).status, 400);
+  await create(env, { ...issue, sendAt: inAnHour() });
+  assert.equal((await create(env, { ...issue, sendAt: new Date(Date.now() + 2 * 3600_000).toISOString() })).status, 409, 'another time for the same send: cancel first');
+  assert.deepEqual((await rows(env, 'SELECT key FROM sends')).length, 1);
 });

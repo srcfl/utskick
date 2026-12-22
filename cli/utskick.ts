@@ -6,6 +6,8 @@
 //   node cli/utskick.ts send <issue.html> --list newsletter --key newsletter-22 --subject "…" --test you@example.com [--fname You]
 //   node cli/utskick.ts send <issue.html> --list newsletter --key newsletter-22 --subject "…" --confirm <count>
 //   node cli/utskick.ts resend <issue.html> --list newsletter --parent newsletter-22 --subject "…" [--after-days 3] [--dry-run | --confirm N]
+//     --at "2027-01-14 08:00" with --confirm: the Worker sends it then, in this computer's time zone; this computer may be off
+//   node cli/utskick.ts cancel <key>          take back a scheduled send whose time has not come
 //   node cli/utskick.ts resume <key>          carry on with a send that stopped, e.g. a test send
 //   node cli/utskick.ts stats <key>
 //   node cli/utskick.ts retry-unknown <key>   send the rows SES may or may not have taken, after you checked
@@ -39,6 +41,7 @@ const { positionals, values: o } = parseArgs({
     rate: { type: 'string', default: '10' },
     parent: { type: 'string' },
     'after-days': { type: 'string', default: '3' },
+    at: { type: 'string' },
   },
 });
 const [command, arg] = positionals;
@@ -54,6 +57,21 @@ async function api(method: string, path: string, body?: unknown, raw?: Uint8Arra
   if (!res.ok) throw Object.assign(new Error(`${method} ${path}: ${res.status} ${data.error ?? ''}`), { status: res.status, code: String(data.error ?? '') });
   return data;
 }
+
+// --at in this computer's time zone, unless it ends in Z or an offset. A date alone is not enough.
+function sendAt(): string | undefined {
+  if (o.at === undefined) return undefined;
+  const at = /^\d{4}-\d\d-\d\d[ T]\d\d:\d\d(:\d\d)?(Z|[+-]\d\d:\d\d)?$/.test(o.at) ? new Date(o.at.replace(' ', 'T')) : null;
+  if (!at || Number.isNaN(at.getTime())) fail(`--at takes a date and a time, e.g. --at "2027-01-14 08:00": ${o.at}`);
+  if (at.getTime() <= Date.now()) fail(`--at is in the past: ${local(at.toISOString())}`);
+  return at.toISOString();
+}
+
+// Both clocks, so a wrong time zone shows.
+const local = (utc: string) => `${new Date(utc).toLocaleString('sv-SE', { dateStyle: 'short', timeStyle: 'short' })} ${Intl.DateTimeFormat().resolvedOptions().timeZone} (${utc.slice(0, 16).replace('T', ' ')} UTC)`;
+
+// What the Worker refused, in its own words; a stack trace says nothing more.
+process.on('uncaughtException', (error: Error & { status?: number }) => fail(error.status ? error.message : error.stack ?? String(error)));
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
@@ -126,6 +144,7 @@ function printDryRun(r: any) {
   // Older Workers do not send the size either.
   if (Number.isFinite(r.bytes)) console.log(`size: ${(r.bytes / 1024).toFixed(1)} KB (the sample's HTML)`);
   printWarnings(r);
+  if (r.sendAt) console.log(`goes out: ${local(r.sendAt)}`);
   console.log(`subject: ${r.sample.subject}\nfrom: ${r.sample.from}\nreply-to: ${r.sample.replyTo}`);
   console.log(`tracked links (${r.links.length}):`);
   r.links.forEach((l: string, n: number) => console.log(`  ${n}  ${l}`));
@@ -142,8 +161,10 @@ async function send(kind: 'live' | 'resend') {
   const key = kind === 'resend' ? o.key ?? `${o.parent}-resend` : o.key;
   if (!key) fail('--key is required, e.g. --key the-source-22');
   if (!o.subject) fail('--subject is required');
+  const at = sendAt();
+  if (at && o.test) fail('A test goes out at once: leave out --at.');
   const html = await withHostedImages(arg, readFileSync(arg, 'utf8'));
-  const body: Record<string, unknown> = { key, list: list(), kind, subject: o.subject, html, fnameFallback: o['fname-fallback'] };
+  const body: Record<string, unknown> = { key, list: list(), kind, subject: o.subject, html, fnameFallback: o['fname-fallback'], sendAt: at };
   if (kind === 'resend') Object.assign(body, { parent: o.parent, afterDays: Number(o['after-days']) });
 
   if (o.test) {
@@ -154,6 +175,9 @@ async function send(kind: 'live' | 'resend') {
     return deliver(testKey);
   }
   const dry = await api('POST', '/admin/sends', { ...body, dryRun: true });
+  // A Worker from before --at would create the send without a time, and nobody would send it.
+  if (at && !dry.sendAt) fail('This Worker cannot schedule a send yet: deploy it first. Nothing was created.');
+  if (dry.existing && dry.sendAt && Date.parse(dry.sendAt) > Date.now()) return console.log(`${key} is scheduled already: ${dry.recipients} recipients, ${local(dry.sendAt)}. \`cancel ${key}\` takes it back.`);
   if (dry.existing) {
     // Created and confirmed earlier with this exact content: carry on with whoever is left.
     if (o['dry-run']) return console.log(`${key} exists with ${dry.recipients} recipients; \`stats ${key}\` shows where it stands`);
@@ -168,6 +192,7 @@ async function send(kind: 'live' | 'resend') {
   // The count matches, so this goes out. Show once more what the dry run warned about.
   printWarnings(dry);
   const r = await api('POST', '/admin/sends', body);
+  if (at) return console.log(`scheduled ${key}: ${r.recipients} recipients, ${local(r.sendAt)}. The Worker sends it; this computer may be off. \`cancel ${key}\` takes it back until then.`);
   console.log(`created ${key}: ${r.recipients} recipients`);
   await deliver(key);
 }
@@ -177,6 +202,7 @@ async function stats(key: string) {
   const sent = s.status.sent ?? 0;
   const pct = (n: number) => (sent ? `${((100 * n) / sent).toFixed(1)} %` : '–');
   console.log(`${s.key} (${s.kind}, ${s.list}): ${s.subject}`);
+  if (s.sendAt) console.log(`goes out: ${local(s.sendAt)}`);
   console.log(`recipients ${s.recipients} · ${Object.entries(s.status).map(([k, v]) => `${k} ${v}`).join(' · ')}`);
   console.log(`delivered ${s.delivered} · bounced ${s.bounced} · soft bounces ${s.softBounced} · complaints ${s.complaints} · unsubscribed ${s.unsubscribed}`);
   console.log(`opens ${s.opens.unique} unique (${pct(s.opens.unique)}), ${s.opens.total} total · clicks ${s.clicks.unique} unique (${pct(s.clicks.unique)}), ${s.clicks.total} total`);
@@ -200,8 +226,13 @@ switch (command) {
   case 'send': await send('live'); break;
   case 'resend': await send('resend'); break;
   case 'stats': await stats(arg ?? fail('which key?')); break;
+  case 'cancel': {
+    const r = await api('POST', `/admin/sends/${arg ?? fail('which key?')}/cancel`, {});
+    console.log(`cancelled ${r.key}: nothing went out to its ${r.recipients} recipients`);
+    break;
+  }
   case 'resume': await deliver(arg ?? fail('which key?')); break;
   case 'retry-unknown': console.log(await api('POST', `/admin/sends/${arg ?? fail('which key?')}/retry-unknown`, {})); break;
   case 'retry-failed': console.log(await api('POST', `/admin/sends/${arg ?? fail('which key?')}/retry-failed`, {})); break;
-  default: fail('commands: import, send, resend, resume, stats, retry-unknown, retry-failed (see the top of cli/utskick.ts)');
+  default: fail('commands: import, send, resend, cancel, resume, stats, retry-unknown, retry-failed (see the top of cli/utskick.ts)');
 }

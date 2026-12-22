@@ -4,6 +4,9 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { handle } from '../src/app.ts';
 import { admin, fakeSes, rows, testEnv } from './helpers.ts';
@@ -83,4 +86,30 @@ test('retry-failed puts the failed rows of a send back in line', async () => {
   assert.equal(r.code, 0, r.stderr);
   assert.match(r.stdout, /requeued: 1/);
   assert.deepEqual(await rows(env, `SELECT status FROM deliveries ORDER BY status`), [{ status: 'pending' }, { status: 'sent' }]);
+});
+
+test('--at needs the count, schedules without sending, shows both clocks, and cancel takes it back', async () => {
+  const env = await sendReady(3);
+  const url = await serve(env);
+  const file = join(mkdtempSync(join(tmpdir(), 'utskick-')), 'issue.html');
+  writeFileSync(file, '<p>New</p><a href="*|UNSUB|*">u</a>');
+  const day = new Date(Date.now() + 5 * 86_400_000).toISOString().slice(0, 10);
+  const run = (...more: string[]) => cli(['send', file, '--list', 'the-source', '--key', 'k2', '--subject', 'S', ...more], { MAILER_URL: url, TZ: 'Europe/Stockholm' });
+
+  const without = await run('--at', `${day}T08:00+01:00`);
+  assert.equal(without.code, 1);
+  assert.match(without.stderr, /--confirm 3/);
+  assert.match(without.stdout, new RegExp(`goes out: .*Europe/Stockholm \\(${day} 07:00 UTC\\)`));
+
+  const r = await run('--at', `${day}T08:00+01:00`, '--confirm', '3');
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /scheduled k2: 3 recipients/);
+  assert.deepEqual(await rows(env, `SELECT send_at FROM sends WHERE key = 'k2'`), [{ send_at: `${day}T07:00:00Z` }]);
+  assert.match((await run('--confirm', '3')).stdout, /k2 is scheduled already/);
+  assert.equal(ses.outbox.length, 0);
+
+  const c = await cli(['cancel', 'k2'], { MAILER_URL: url });
+  assert.match(c.stdout, /cancelled k2/, c.stderr);
+  for (const at of ['2020-01-01 08:00', day, 'tomorrow']) assert.equal((await run('--at', at, '--confirm', '3')).code, 1, at);
+  assert.deepEqual(await rows(env, 'SELECT key FROM sends'), [{ key: 'k1' }]);
 });

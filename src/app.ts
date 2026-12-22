@@ -11,7 +11,7 @@ import { mcpRoute } from './mcp.ts';
 import { adminOAuth, oauthRoute } from './oauth.ts';
 import { archiveUnsubscribePage, confirmPage, donePage, notFound, testDonePage } from './pages.ts';
 import { render } from './render.ts';
-import { createSend, retryFailed, retryUnknown, runBatch, stats } from './send.ts';
+import { cancelSend, createSend, retryFailed, retryUnknown, runBatch, stats } from './send.ts';
 import { isSnsUrl, regionOf, verifySns, type SnsMessage } from './sns.ts';
 import { boundedText, signupRoute, unsubscribeRoute } from './signup.ts';
 import { statusRoute } from './status.ts';
@@ -301,7 +301,7 @@ const localUrl = (url: string) => {
 // array held (contacts, suppressions, test addresses), and the numbers in the answer.
 function adminSummary(body: Record<string, any>, status: number, result: Record<string, unknown>) {
   const s: Record<string, unknown> = {};
-  for (const k of ['list', 'key', 'kind', 'parent', 'source', 'clientId']) if (typeof body[k] === 'string') s[k] = body[k].slice(0, 120);
+  for (const k of ['list', 'key', 'kind', 'parent', 'source', 'clientId', 'sendAt']) if (typeof body[k] === 'string') s[k] = body[k].slice(0, 120);
   for (const [k, v] of Object.entries(body)) {
     if (Array.isArray(v)) s[k] = v.length;
     else if (typeof v === 'number' || typeof v === 'boolean') s[k] = v;
@@ -321,6 +321,7 @@ async function adminAction(request: Request, env: Env, path: string, body: Recor
   if (request.method === 'POST' && (m = path.match(/^\/admin\/sends\/([a-z0-9-]+)\/batch$/))) return json(await runBatch(env, m[1], body.max ?? 10, now));
   if (request.method === 'POST' && (m = path.match(/^\/admin\/sends\/([a-z0-9-]+)\/retry-unknown$/))) return json(await retryUnknown(env, m[1]));
   if (request.method === 'POST' && (m = path.match(/^\/admin\/sends\/([a-z0-9-]+)\/retry-failed$/))) return json(await retryFailed(env, m[1]));
+  if (request.method === 'POST' && (m = path.match(/^\/admin\/sends\/([a-z0-9-]+)\/cancel$/))) return json(await cancelSend(env, m[1], now));
   if (request.method === 'GET' && (m = path.match(/^\/admin\/sends\/([a-z0-9-]+)$/))) return json(await stats(env, m[1]));
   if (request.method === 'PUT' && (m = path.match(/^\/admin\/images\/([0-9a-f]{64}\.(jpg|png|gif|webp))$/))) {
     if (!env.IMAGES) throw new HttpError(503, 'no_image_bucket');

@@ -10,7 +10,7 @@ export default class Mailer extends WorkerEntrypoint<Env> {
     return handle(request, this.env);
   }
 
-  // Every minute (cloudflare.config.ts): sends what an admin approved, then clears out expired OAuth state.
+  // Every minute (cloudflare.config.ts): sends what an admin approved and what is due, then clears out expired OAuth state.
   async scheduled(_controller: ScheduledController) {
     await cron(this.env);
   }

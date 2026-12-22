@@ -52,7 +52,7 @@ Not built, on purpose:
 5. Send or Decline. The answer counts once: the request is single-use and ends `approval.hours` after the assistant asked, 24 hours unless the config says otherwise. The recipient count is taken again when the admin opens the page and when they press Send.
 6. On Send, Utskick creates the send (`kind` live) as the CLI would. The cron trigger, every minute, sends approved sends 14 mails a second for at most 50 seconds and 30 batches a run, until none are left. A request approved less than two minutes ago whose send is not there yet waits for the next run; after that it fails as `no_such_send`. If SES refuses for the whole account (a bad key, sending paused, the sandbox, the day's quota), the run stops, logs SES's error type once, and the request stays approved for the next run. If SES refuses every mail of a batch the same way, the batch goes back in line once; refused the same way again, those rows stay `failed` and the send goes on, so one send cannot hold up the others. `approval_status` and `send_stats` show the progress.
 
-Sends made with the CLI (`node cli/utskick.ts send … --confirm N`) do not pass through any of this, and the cron leaves them alone.
+Sends made with the CLI (`node cli/utskick.ts send … --confirm N`) do not pass through any of this. The cron sends only those made with `--at`, once their time comes.
 
 ## Lists for one mailing
 
