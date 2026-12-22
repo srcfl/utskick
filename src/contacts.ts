@@ -1,5 +1,5 @@
 // Who is on which list: imports, sign-ups, and taking addresses off.
-import { isList } from './config.ts';
+import { isList, type Config } from './config.ts';
 import type { Env } from './env.ts';
 import { HttpError, iso, normalizeEmail, sha256 } from './util.ts';
 
@@ -120,31 +120,41 @@ export function firstName(name: unknown): string | null {
   return n.length <= 40 && /^\p{L}[\p{L}\p{M} '’-]*$/u.test(n) ? n : null;
 }
 
-// A sign-up someone made on a form. A new sign-up for a list lifts a list-scoped unsubscribe for
-// that list, so someone who left can join again. It never lifts a bounce, complaint, or
-// Mailchimp-cleaned suppression, never changes a known contact, and never rewrites the consent of
-// an existing subscription. A name that is not a name is dropped. The answer is the same in every
-// case, so the form does not reveal who is on a list.
-export async function subscribe(env: Env, s: Signup, now = new Date()): Promise<{ ok: true }> {
-  const { list } = s;
-  if (!isList(env.CONFIG, list)) throw new Error('invalid_list');
-  const source = typeof s.source === 'string' && /^[a-z0-9-]{1,40}$/.test(s.source) ? s.source : 'form';
+// Reasons a person can undo by signing up again: they left this list themselves. In SQL.
+export const onceUnsubscribed = `'unsubscribe', 'mailchimp-unsubscribed'`;
+
+// The fields as they are stored, or the first that is wrong. A name that is not a name is dropped.
+export function checkSignup(config: Config, s: Signup) {
+  if (!isList(config, s.list)) throw new Error('invalid_list');
   const email = normalizeEmail(s.email);
   if (!email) throw new Error('invalid_email');
   if (typeof s.consent !== 'string' || !s.consent || s.consent.length > 64) throw new Error('invalid_consent');
-  const country = typeof s.country === 'string' && /^[A-Z]{2}$/.test(s.country) ? s.country : null;
+  return {
+    email, list: s.list, consent: s.consent,
+    source: typeof s.source === 'string' && /^[a-z0-9-]{1,40}$/.test(s.source) ? s.source : 'form',
+    firstName: firstName(s.firstName),
+    country: typeof s.country === 'string' && /^[A-Z]{2}$/.test(s.country) ? s.country : null,
+  };
+}
+
+// Signs an address up at once. Only for someone known to own it: they pressed the button in our mail
+// (src/confirm.ts), or a `verified` form's server checked it. So it lifts an earlier unsubscribe from
+// this list, in Mailchimp too, and they can join again. It never lifts a bounce, a complaint or a
+// Mailchimp-cleaned suppression, never changes a known contact, and never rewrites the consent of
+// an existing subscription. The answer is the same in every case.
+export async function subscribe(env: Env, s: Signup, now = new Date()): Promise<{ ok: true }> {
+  const { email, list, consent, source, firstName, country } = checkSignup(env.CONFIG, s);
   const hash = await sha256(email);
   // One batch whatever the address, with the suppression checked in each insert: a suppressed
   // address takes as long as a new one, so the time of the answer tells nothing either.
   const free = `NOT EXISTS (SELECT 1 FROM suppressions WHERE email_hash = ?2 AND scope IN (?3, '*'))`;
   await env.DB.batch([
-    // Only a list-scoped unsubscribe for this list; bounce, complaint, and Mailchimp-cleaned stay.
-    env.DB.prepare(`DELETE FROM suppressions WHERE email_hash = ?1 AND scope = ?2 AND reason = 'unsubscribe'`).bind(hash, list),
+    env.DB.prepare(`DELETE FROM suppressions WHERE email_hash = ?1 AND scope = ?2 AND reason IN (${onceUnsubscribed})`).bind(hash, list),
     joinedStatement(env.DB, list, email, hash, iso(now).slice(0, 10)),
     env.DB.prepare(`INSERT INTO contacts (email, email_hash, first_name, country) SELECT ?1, ?2, ?4, ?5 WHERE ${free} ON CONFLICT DO NOTHING`)
-      .bind(email, hash, list, firstName(s.firstName), country),
+      .bind(email, hash, list, firstName, country),
     env.DB.prepare(`INSERT INTO subscriptions (contact_id, list, consent, consented_at, source) SELECT id, ?3, ?4, ?5, ?6 FROM contacts WHERE email = ?1 AND ${free}
-      ON CONFLICT DO NOTHING`).bind(email, hash, list, s.consent, iso(now), source),
+      ON CONFLICT DO NOTHING`).bind(email, hash, list, consent, iso(now), source),
   ]);
   return { ok: true };
 }

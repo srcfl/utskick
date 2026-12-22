@@ -1,4 +1,4 @@
-// The few pages a reader can land on: unsubscribe, done, not found. Plain HTML, no scripts.
+// The few pages a reader can land on: confirm a sign-up, unsubscribe, done, not found. Plain HTML, no scripts.
 import type { Config } from './config.ts';
 import { escapeHtml } from './render.ts';
 
@@ -32,6 +32,22 @@ export function page(site: Site, title: string, body: string, status = 200): Res
 }
 
 const help = (site: Site) => `<p class="small">Questions? Email <a href="mailto:${escapeHtml(site.support)}">${escapeHtml(site.support)}</a>.</p>`;
+
+export function confirmSignupPage(site: Site, listName: string): Response {
+  return page(site, `Sign up for ${listName}`, `<h1>Sign up for ${escapeHtml(listName)}?</h1>
+<p>Press the button and you are on the list. Every email has a link to leave it.</p>
+<form method="post"><button type="submit">Yes, sign me up</button></form>${help(site)}`);
+}
+
+export function confirmedPage(site: Site, listName: string): Response {
+  return page(site, 'Signed up', `<h1>You are signed up.</h1>
+<p>We will email you from ${escapeHtml(listName)}. You can leave whenever you like, with the link in every email.</p>${help(site)}`);
+}
+
+export function signupGone(site: Site): Response {
+  return page(site, 'Link no longer works', `<h1>This link no longer works.</h1>
+<p>If you have pressed the button already, you are signed up. Otherwise the link is more than two days old: sign up again and we will send a new one.</p>${help(site)}`, 404);
+}
 
 export function confirmPage(site: Site, listName: string): Response {
   return page(site, `Unsubscribe from ${listName}`, `<h1>Unsubscribe from ${escapeHtml(listName)}?</h1>

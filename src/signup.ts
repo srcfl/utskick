@@ -2,6 +2,7 @@
 // Origin, a server route by its key. The answer is the same for a new, a known and a suppressed
 // address, so the form reveals nothing, and a refused request stores nothing.
 import { isList, type Config, type FormConfig } from './config.ts';
+import { mailConfirmations, requestSignup } from './confirm.ts';
 import { firstName, forget, subscribe, type Signup } from './contacts.ts';
 import type { Env } from './env.ts';
 import { HttpError, json, normalizeEmail, sameSecret } from './util.ts';
@@ -14,7 +15,11 @@ const limit = 10, period = 60;
 interface Form { name: string; config: FormConfig }
 type Fields = Record<string, unknown>;
 
-export async function signupRoute(request: Request, env: Env): Promise<Response> {
+// Work that may finish after the answer has gone out. src/index.ts hands it to the Worker's waitUntil;
+// without that, as in the tests, it is done before the answer.
+export type Later = (work: Promise<unknown>) => unknown;
+
+export async function signupRoute(request: Request, env: Env, later: Later = work => work): Promise<Response> {
   const forms = env.CONFIG.forms ?? {};
   const origin = request.headers.get('Origin');
   if (request.method === 'OPTIONS') return preflight(forms, origin);
@@ -36,7 +41,14 @@ export async function signupRoute(request: Request, env: Env): Promise<Response>
     const client = clientKey(named || request.headers.get('CF-Connecting-IP') || 'unknown');
     if (!await signupAllowed(env, `${form.name}:${client}`)) throw new HttpError(429, 'rate_limited');
     // A filled hidden field means a form-filling bot. Answer as if it worked and store nothing.
-    if (!present(fields.website)) await subscribe(env, checkFields(fields, form, env.CONFIG));
+    if (!present(fields.website)) {
+      const signup = checkFields(fields, form, env.CONFIG);
+      if (form.config.key && form.config.verified) await subscribe(env, signup);
+      else {
+        await requestSignup(env, signup);
+        await later(mailConfirmations(env).catch(logFailure));
+      }
+    }
     return reply(form, origin, thanks, null);
   } catch (error) {
     if (!(error instanceof HttpError)) throw error;
@@ -44,10 +56,13 @@ export async function signupRoute(request: Request, env: Env): Promise<Response>
   }
 }
 
+// The sign-up is stored, and the cron mails it within a minute: the person at the form need not know.
+export const logFailure = (error: unknown) => console.error(JSON.stringify({ event: 'confirmations_failed', message: String(error).slice(0, 200) }));
+
 // POST /unsubscribe: a server form takes an address off one of its lists, as when a reader turns the
 // newsletter off in an app. Only with the form's key: in a browser, anyone could take anyone off.
-// The address is suppressed for that list, so the form cannot sign it up again. The answer is the
-// same whether or not it was on the list.
+// The address is suppressed for that list until its owner signs up again. The answer is the same
+// whether or not it was on the list.
 export async function unsubscribeRoute(request: Request, env: Env): Promise<Response> {
   if (request.method !== 'POST') {
     const res = json({ error: 'method_not_allowed' }, 405);

@@ -5,7 +5,7 @@ import { firstName, subscribe } from '../src/contacts.ts';
 import { normalizeEmail } from '../src/util.ts';
 import { admin, rows, testEnv } from './helpers.ts';
 
-// What the FTW site sends over the service binding after its own checks.
+// subscribe() is for someone known to own the address; a form's sign-up passes test/confirm.test.ts first.
 const signup = { email: 'Tinkerer@Example.com', list: 'ftw-news', country: 'SE', consent: 'news-2026-10-30', source: 'ftw-web' };
 
 test('a form sign-up lands on its list with its consent, time and source', async () => {
@@ -73,11 +73,15 @@ test('a sign-up for a known address changes neither the contact nor an existing 
   for (const s of [
     { email: 'eva@example.com', firstName: 'Call 0701234567 to verify your account', country: 'SE' },
     { email: 'Olle@Example.com', firstName: 'Someone Else', country: 'SE' },
-    { email: 'left@example.com', firstName: 'Left' },
   ]) assert.deepEqual(await subscribe(env, { ...s, list: 'the-source', consent: 'the-source-2026-11', source: 'web' }, later), { ok: true });
   assert.deepEqual(await rows(env, 'SELECT * FROM contacts ORDER BY id'), before);
   assert.deepEqual(await rows(env, 'SELECT * FROM subscriptions ORDER BY contact_id, list'), subsBefore);
+  // Someone who left in Mailchimp and now signs up themselves is back.
   assert.deepEqual(await rows(env, 'SELECT scope, reason FROM suppressions'), [{ scope: 'the-source', reason: 'mailchimp-unsubscribed' }]);
+  await subscribe(env, { email: 'left@example.com', list: 'the-source', consent: 'the-source-2026-11', source: 'web' }, later);
+  assert.deepEqual(await rows(env, 'SELECT * FROM suppressions'), []);
+  assert.equal((await rows(env, `SELECT 1 FROM contacts WHERE email = 'left@example.com'`)).length, 1);
+  await env.DB.prepare(`DELETE FROM contacts WHERE email = 'left@example.com'`).run();
   // A new list for a known contact is a new subscription; the contact still stays as it was.
   await subscribe(env, { email: 'olle@example.com', list: 'ftw-news', consent: 'news-1', firstName: 'X', country: 'SE', source: 'ftw-web' }, later);
   assert.deepEqual(await rows(env, 'SELECT * FROM contacts ORDER BY id'), before);

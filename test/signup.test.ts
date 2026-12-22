@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { handle } from '../src/app.ts';
 import type { Config } from '../src/config.ts';
-import { rows, testConfig, testEnv } from './helpers.ts';
+import { fakeSes, rows, testConfig, testEnv } from './helpers.ts';
+
+// A browser form's sign-up sends a confirmation mail (test/confirm.test.ts).
+fakeSes();
 
 // Two forms: one in a browser on example.com, one behind a server route that holds a key.
 // ftw-box has no consent id, so no form can sign anyone up for it.
@@ -16,7 +19,7 @@ const config: Config = {
   },
   forms: {
     'example-web': { lists: ['the-source', 'ftw-box'], origins: ['https://example.com', 'https://www.example.com'] },
-    'example-server': { lists: ['the-source', 'ftw-news'], origins: ['https://app.example.com'], key: true },
+    'example-server': { lists: ['the-source', 'ftw-news'], origins: ['https://app.example.com'], key: true, verified: true },
   },
 };
 const key = '5f0c1d2e3a4b59687766554433221100ffeeddccbbaa99887766554433221100';
@@ -48,15 +51,18 @@ function preflight(origin: string) {
   });
 }
 
+// What a form left behind: on a list, or waiting to be confirmed.
 const stored = (e: ReturnType<typeof env>) => rows(e, `SELECT c.email, c.first_name, c.country, s.list, s.consent, s.source
-  FROM subscriptions s JOIN contacts c ON c.id = s.contact_id ORDER BY c.email, s.list`);
+  FROM subscriptions s JOIN contacts c ON c.id = s.contact_id
+  UNION ALL SELECT email, first_name, country, list, consent, source FROM signups ORDER BY 1, 4`);
+const onLists = (e: ReturnType<typeof env>) => rows(e, 'SELECT list FROM subscriptions');
 
 async function refused(res: Response, status: number, error: string) {
   assert.equal(res.status, status);
   assert.deepEqual(await res.json(), { error });
 }
 
-test('a browser form on an allowed origin signs the reader up, with CORS for that origin only', async () => {
+test('a browser form on an allowed origin takes the sign-up, to be confirmed, with CORS for that origin only', async () => {
   const e = env();
   const res = await handle(post(signup), e);
   assert.equal(res.status, 200);
@@ -67,6 +73,7 @@ test('a browser form on an allowed origin signs the reader up, with CORS for tha
   assert.deepEqual(await stored(e), [
     { email: 'reader@example.com', first_name: 'Robin', country: 'SE', list: 'the-source', consent: 'the-source-2026-11', source: 'example-web' },
   ]);
+  assert.deepEqual(await onLists(e), [], 'on no list until the owner of the address confirms');
 });
 
 test('an origin not on the list is refused and nothing is stored', async () => {
@@ -198,9 +205,8 @@ test('a new, a known and a suppressed address get the same answer', async () => 
   };
   const first = await answer('known@example.com', '192.0.2.10');
   const again = await answer('known@example.com', '192.0.2.11');
-  const { hash } = (await rows<{ hash: string }>(e, `SELECT email_hash AS hash FROM contacts`))[0];
-  await e.DB.prepare('DELETE FROM subscriptions').run();
-  await e.DB.prepare('DELETE FROM contacts').run();
+  const { hash } = (await rows<{ hash: string }>(e, `SELECT email_hash AS hash FROM signups`))[0];
+  await e.DB.prepare('DELETE FROM signups').run();
   await e.DB.prepare(`INSERT INTO suppressions (email_hash, scope, reason) VALUES (?, '*', 'bounce')`).bind(hash).run();
   const suppressed = await answer('known@example.com', '192.0.2.12');
   assert.deepEqual(again, first);
@@ -273,6 +279,7 @@ test('Sourceful\'s config: the website form posts from its server with a key, fo
   await refused(await handle(post({ ...body, list: 'ftw-news', consent: 'news-2026-10-30' }, { origin: null, key }), e), 400, 'invalid_list');
   assert.equal((await handle(post(body, { origin: null, key }), e)).status, 200);
   assert.deepEqual((await stored(e)).map(r => [r.email, r.list, r.consent, r.source]), [['reader@example.com', 'the-source', 'the-source-2026-11', 'sourceful-web']]);
+  assert.deepEqual(await onLists(e), [], 'anyone can type any address on the website, so its owner confirms');
 });
 
 test('Sourceful\'s config: the app\'s accounts go to a list of their own, apart from The Source', async () => {
@@ -285,6 +292,7 @@ test('Sourceful\'s config: the app\'s accounts go to a list of their own, apart 
   await refused(await handle(post(body, { origin: null, key }), e), 400, 'invalid_list');
   assert.equal((await handle(post(body, { origin: null, key: app }), e)).status, 200);
   assert.deepEqual((await stored(e)).map(r => [r.list, r.consent, r.source]), [['app-users', 'app-account-2026-11', 'sourceful-app']]);
+  assert.deepEqual(await onLists(e), [{ list: 'app-users' }], 'the app is signed in with the address: on the list at once');
   assert.equal((await handle(unsubscribe({ email: body.email, list: 'app-users' }, { key: app }), e)).status, 200);
   assert.deepEqual(await stored(e), []);
 });
@@ -303,7 +311,7 @@ test('a first name that is not plainly a name is dropped, and the sign-up still 
     const res = await handle(post({ ...signup, first_name }), e);
     assert.equal(res.status, 200, first_name);
   }
-  const names = await e.DB.prepare('SELECT first_name FROM contacts').all();
+  const names = await e.DB.prepare('SELECT first_name FROM signups').all();
   assert.deepEqual(names.results.map((r: Record<string, unknown>) => r.first_name), [null]);
 });
 
